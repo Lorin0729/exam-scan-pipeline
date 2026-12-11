@@ -152,6 +152,46 @@ python -m exam_scan.recover --case examples/demo_recover.json
 
 实测一页 10 题：锚点 10 个全部对上，答案槽 2 个（第 9、10 题填空）全部归到正确题号；印刷公式不再被误判成手写。已知限制：选择题的 `（ ）` 槽识别不了——学生字母写在括号里，和括号连成一个连通域，这类题改用题干行整行裁图。
 
+## 读数层：两路交叉
+
+答案槽裁图交给视觉模型转写，**接两家、交叉验**。任何 OpenAI 兼容端点都能用（qwen-vl / doubao-vision / glm-v / 本地 vLLM），换供应商只改环境变量：
+
+```bash
+# 主路：阿里云百炼
+QWEN_API_KEY=sk-xxx
+QWEN_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+QWEN_MODEL=qwen-vl-max
+
+# 副路：火山方舟
+DOUBAO_API_KEY=xxx
+DOUBAO_BASE_URL=https://ark.cn-beijing.volces.com/api/v3
+DOUBAO_MODEL=doubao-1.5-vision-pro
+```
+
+```bash
+# 先导出裁图看边界对不对（不联网）
+python -m exam_scan.reader --pdf paper.pdf --layout out/layout.json --dump out/crops
+
+# 有 Key 时直接跑读数
+python -m exam_scan.reader --pdf paper.pdf --layout out/layout.json --out out/readings.json
+
+# 只验裁决逻辑
+python -m exam_scan.reader --case examples/demo_crosscheck.json
+```
+
+裁决只有四种结局：
+
+| 结论 | 条件 | 处理 |
+|---|---|---|
+| `agree` | 两路读数等价 | 采信 |
+| `resolved` | 不一致，但反解支持其中一路 | 采信被支持的，另一路驳回 |
+| `single` | 只有一路读得出 | 采信并标记，批改时降权 |
+| `pending` | 都读不出，或都不被反解支持 | 待核，**不判错** |
+
+`examples/demo_crosscheck.json` 是个真实场景：主路把 `x≥3` 读成 `x≥8`，副路读对，`s-3>=0` 反解出 `x>=3`，于是驳回主路。没有这一步，这道题会被判错。
+
+prompt 里明确要求模型读不清时返回 `unreadable`，而不是给一个看起来合理的答案——后者比读错更难发现。
+
 ## 读取扫描件（切条拼图）
 
 ```bash
@@ -184,6 +224,7 @@ exam_scan/
   slots.py    # 结构线 → 答案槽（区分答案横线/分数线/根号）
   layout.py   # 一页 → layout.json（题号锚点 / 题干框 / 答案槽）
   roles.py    # 笔迹角色判定（答案/过程/草稿/涂鸦/批改符号）
+  reader.py   # 答案槽读数（单路/双路交叉裁决）
   recover.py  # 反向验证：解出被遮挡的未知量并与书写对照
   grade.py    # 标准答案 + 学生作答 → 判定/得分/报告
   deck.py     # 题库 JSON → 答案 PPTX
@@ -194,6 +235,7 @@ examples/
   demo_key.json      # 自编示例答案库（批改）
   demo_student.json  # 自编示例学生作答
   demo_recover.json  # 自编示例：反向验证
+  demo_crosscheck.json # 自编示例：两路读数冲突与裁决
 tools/
   export_preview.ps1 # 用 PowerPoint 导出 PNG，检查排版溢出
   publish.ps1        # 首次发布：安装 gh → 登录 → 建库 → 推送

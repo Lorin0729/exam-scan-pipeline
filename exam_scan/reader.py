@@ -1,0 +1,291 @@
+"""读数层：把答案槽裁图交给视觉模型转写，两路交叉后再下结论。
+
+设计要点：
+1. 不绑定厂商。任何 OpenAI 兼容端点（qwen-vl / doubao-vision / glm-v / 本地 vLLM）
+   都走同一套 chat/completions，换供应商只改 base_url 和 model。
+2. 两路独立读数。一致才采信；不一致交给 sympy 反解裁决；都判不了就标待核。
+3. 允许模型说"看不清"。prompt 里明确要求读不清返回 unreadable，
+   比让它猜一个看起来合理的答案安全得多。
+"""
+import base64
+import io
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass, field
+
+from .grade import same_answer
+from .recover import recover
+
+PROMPT = """你是数学阅卷助手。共两张图：
+第一张是一道题的题干（印刷体，可能含分式、根号、上下标）；
+第二张是学生在这道题的作答区域，可能有手写、涂改，也可能空白。
+
+只转写第二张图里的手写内容。规则：
+1. 只写学生实际写的内容，不要补全、不要推理、不要给解题过程
+2. 分数写 a/b，根号写 sqrt(...)，乘方写 ^，不等号写 >= <=，负号写 -
+3. 区域空白返回 type="empty"；有笔迹但认不出返回 type="unreadable"，value 留空
+4. 不要输出 markdown 代码块，只输出一行 JSON：
+{"value": "...", "type": "answer|empty|unreadable", "confidence": 0.0}
+"""
+
+
+@dataclass
+class Reading:
+    value: str = ""
+    kind: str = "unreadable"          # answer / empty / unreadable
+    confidence: float = 0.0
+    model: str = ""
+
+    @property
+    def usable(self) -> bool:
+        return self.kind == "answer" and bool(self.value.strip())
+
+
+def _b64(img_bytes: bytes) -> str:
+    return "data:image/png;base64," + base64.b64encode(img_bytes).decode()
+
+
+def _parse_json(text: str) -> dict:
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return {}
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return {}
+
+
+class Reader:
+    """一个 OpenAI 兼容的视觉读数器。"""
+
+    def __init__(self, base_url: str, model: str, api_key: str, name: str = "", timeout: int = 90):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.name = name or model
+        self.timeout = timeout
+
+    @classmethod
+    def from_env(cls, prefix: str):
+        """从环境变量读配置：{PREFIX}_API_KEY / _BASE_URL / _MODEL。"""
+        key = os.environ.get(f"{prefix}_API_KEY", "")
+        if not key:
+            return None
+        return cls(os.environ.get(f"{prefix}_BASE_URL", ""),
+                   os.environ.get(f"{prefix}_MODEL", ""),
+                   key, name=prefix.lower())
+
+    def read(self, stem_png: bytes, answer_png: bytes) -> Reading:
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": PROMPT},
+                    {"type": "image_url", "image_url": {"url": _b64(stem_png)}},
+                    {"type": "image_url", "image_url": {"url": _b64(answer_png)}},
+                ],
+            }],
+        }
+        req = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {self.api_key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                body = json.loads(r.read())
+            text = body["choices"][0]["message"]["content"]
+        except (urllib.error.URLError, KeyError, IndexError, TimeoutError) as exc:
+            return Reading(kind="unreadable", confidence=0.0,
+                           model=f"{self.name}:{type(exc).__name__}")
+        data = _parse_json(text if isinstance(text, str) else str(text))
+        kind = data.get("type", "unreadable")
+        if kind not in ("answer", "empty", "unreadable"):
+            kind = "unreadable"
+        return Reading(value=str(data.get("value", "")).strip(), kind=kind,
+                       confidence=float(data.get("confidence", 0.0) or 0.0),
+                       model=self.name)
+
+
+class MockReader:
+    """不联网的读数器，用来跑通链路和写测试。"""
+
+    def __init__(self, values, name: str = "mock"):
+        self.values = list(values)
+        self.name = name
+        self.i = 0
+
+    def read(self, stem_png: bytes, answer_png: bytes) -> Reading:
+        d = self.values[self.i % len(self.values)]
+        self.i += 1
+        return Reading(value=d.get("value", ""), kind=d.get("type", "answer"),
+                       confidence=d.get("confidence", 0.9), model=self.name)
+
+
+def arbitrate(a: Reading, b: Reading, constraints=None) -> dict:
+    """两路读数裁决。
+
+    一致 → 采信；不一致 → 用可读条件反解，谁与唯一解一致就采信谁；
+    都判不了 → 待核，绝不猜。
+    """
+    if not a.usable and not b.usable:
+        return {"verdict": "pending", "value": "", "reason": "两路都读不出"}
+
+    if not a.usable or not b.usable:
+        keep = a if a.usable else b
+        return {"verdict": "single", "value": keep.value,
+                "reason": f"仅 {keep.model} 读出，另一路为 {b.kind if keep is a else a.kind}"}
+
+    if same_answer(a.value, b.value) is True:
+        return {"verdict": "agree", "value": a.value, "reason": "两路一致"}
+
+    if constraints:
+        hits = []
+        for r in (a, b):
+            res = recover(constraints, r.value)
+            if res["verdict"] == "match" and res["status"] in ("unique", "interval"):
+                hits.append(r)
+        if len(hits) == 1:
+            return {"verdict": "resolved", "value": hits[0].value,
+                    "reason": f"反解支持 {hits[0].model}，驳回 "
+                              f"{(b if hits[0] is a else a).value}"}
+
+    return {"verdict": "pending", "value": "",
+            "reason": f"两路不一致（{a.value} / {b.value}），且反解无法裁决"}
+
+
+def read_slots(crops, readers) -> list:
+    """对每个裁图调用所有读数器并裁决。"""
+    results = []
+    for c in crops:
+        readings = [r.read(c["stem_png"], c["answer_png"]) for r in readers]
+        verdict = arbitrate(*readings[:2]) if len(readings) >= 2 else {
+            "verdict": "single", "value": readings[0].value if readings else "",
+            "reason": "只配置了一路"}
+        results.append({"question": c["question"], "slot": c["slot"],
+                        "readings": [asdict(r) for r in readings], **verdict})
+    return results
+
+
+def _answer_top(ink, x0: int, x1: int, y: int, max_up: int, blank_gap: int = 10) -> int:
+    """从答案横线往上找手写的上边缘：沿墨迹生长，遇连续空白行即停。
+
+    学生常把答案写得比一行还高，固定留白会切掉上半截；而无限放大又会把
+    上一题的印刷字带进来，所以按墨迹实际范围来定。
+    """
+    top = y - 4
+    limit = max(y - max_up, 0)
+    blank = 0
+    while top > limit:
+        if (ink[top - 1, x0:x1] > 0).any():
+            top -= 1
+            blank = 0
+        else:
+            blank += 1
+            if blank >= blank_gap:
+                break
+            top -= 1
+    return max(top - 4, 0)
+
+
+def extract_crops(gray, layout) -> list:
+    """按 layout 裁出"题干 + 作答区"两张图，转成 PNG 字节。"""
+    import cv2
+
+    from .slots import binarize
+
+    line_h = layout.get("line_h", 90)
+    max_up = int(line_h * 2.4)
+    ink = binarize(gray)
+    crops = []
+    for q in layout["questions"]:
+        for si, s in enumerate(q["slots"]):
+            x0, y0, x1, y1 = [int(v) for v in q["stem_box"]]
+            stem = gray[max(y0, 0):y1, max(x0, 0):x1]
+            # 横向放宽：学生常把答案写出横线两端，按槽宽裁会截断
+            ax0 = max(s["x0"] - 60, 0)
+            ax1 = min(s["x1"] + 140, gray.shape[1])
+            ay0 = min(_answer_top(ink, ax0, ax1, s["y"], max_up),
+                      max(s["y"] - int(line_h * 0.9), 0))
+            ans = gray[ay0:s["y"] + 16, ax0:ax1]
+            if stem.size == 0 or ans.size == 0:
+                continue
+            crops.append({"question": q["index"], "slot": si,
+                          "ans_box": [ax0, ay0, ax1, s["y"] + 16],
+                          "stem_png": cv2.imencode(".png", stem)[1].tobytes(),
+                          "answer_png": cv2.imencode(".png", ans)[1].tobytes()})
+    return crops
+
+
+def _main():
+    import argparse
+
+    p = argparse.ArgumentParser(description="答案槽读数：单路/双路交叉裁决")
+    p.add_argument("--case", help="JSON：{primary, secondary, constraints}")
+    p.add_argument("--pdf", help="配合 --layout 导出裁图，不联网")
+    p.add_argument("--layout", help="layout.json")
+    p.add_argument("--page", type=int, default=1)
+    p.add_argument("--out", default="out/readings.json")
+    p.add_argument("--dump", default="out/crops", help="裁图输出目录")
+    a = p.parse_args()
+
+    if a.case:
+        with open(a.case, encoding="utf-8") as f:
+            case = json.load(f)
+
+        def _mk(d, name):
+            return Reading(value=d.get("value", ""), kind=d.get("type", "answer"),
+                           confidence=float(d.get("confidence", 0.0) or 0.0), model=name)
+
+        res = arbitrate(_mk(case["primary"], "primary"),
+                        _mk(case["secondary"], "secondary"),
+                        case.get("constraints"))
+        print(f"结论：{res['verdict']}　值：{res['value'] or '—'}")
+        print(f"理由：{res['reason']}")
+        return
+
+    if not (a.pdf and a.layout):
+        p.error("需要 --case，或同时给 --pdf 与 --layout")
+
+    import cv2
+    import numpy as np
+    import pypdfium2 as pdfium
+
+    from .layout import build_layout
+
+    doc = pdfium.PdfDocument(a.pdf)
+    gray = np.array(doc[a.page - 1].render(scale=300 / 72).to_pil().convert("L"))
+    with open(a.layout, encoding="utf-8") as f:
+        layout = json.load(f)
+
+    crops = extract_crops(gray, layout)
+    os.makedirs(a.dump, exist_ok=True)
+    for c in crops:
+        for suffix, key in (("stem", "stem_png"), ("ans", "answer_png")):
+            path = os.path.join(a.dump, f"q{c['question']}_{c['slot']}_{suffix}.png")
+            with open(path, "wb") as f:
+                f.write(c[key])
+    print(f"导出裁图 {len(crops)} 组 -> {a.dump}")
+
+    readers = [r for r in (Reader.from_env("QWEN"), Reader.from_env("DOUBAO")) if r]
+    if not readers:
+        print("未配置 QWEN_API_KEY / DOUBAO_API_KEY，只导出裁图，不调用模型")
+        return
+    results = read_slots(crops, readers)
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump(results, f, ensure_ascii=False, indent=2)
+    for r in results:
+        print(f"  第{r['question']}题 {r['verdict']:8s} {r['value'] or '—'}")
+    print("->", a.out)
+
+
+if __name__ == "__main__":
+    _main()
