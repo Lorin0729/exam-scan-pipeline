@@ -224,6 +224,97 @@ def extract_crops(gray, layout) -> list:
     return crops
 
 
+SHEET_PROMPT = """图中有若干个编号的作答区域，编号画在每个区域的左上角。
+逐个转写每个区域里的学生手写内容。规则：
+1. 只写学生实际写的内容，不要补全、不要推理
+2. 分数写 a/b，根号写 sqrt(...)，乘方写 ^，不等号写 >= <=，负号写 -
+3. 区域空白 type="empty"；有笔迹但认不出 type="unreadable"，value 留空
+4. 不要输出 markdown 代码块，只输出 JSON 数组：
+[{"i":1,"value":"...","type":"answer|empty|unreadable","confidence":0.0}]
+"""
+
+
+def build_contact_sheet(crops, cols: int = 4, tile=(460, 150), pad: int = 14):
+    """把一页的所有答案格拼成一张图，编号后一次调用读完。
+
+    逐题调用要为每个格子付一次 prompt 和一次请求开销；拼图后这些开销只付一次，
+    图像 token 也因分块边际递减而更省。
+    """
+    import cv2
+    import numpy as np
+
+    tw, th = tile
+    rows = (len(crops) + cols - 1) // cols
+    canvas = np.full((rows * (th + pad) + pad, cols * (tw + pad) + pad), 255, np.uint8)
+    for k, c in enumerate(crops):
+        img = cv2.imdecode(np.frombuffer(c["answer_png"], np.uint8), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            continue
+        h, w = img.shape
+        scale = min(tw / w, th / h)
+        img = cv2.resize(img, (max(int(w * scale), 1), max(int(h * scale), 1)))
+        r, col = divmod(k, cols)
+        y0 = pad + r * (th + pad) + (th - img.shape[0]) // 2
+        x0 = pad + col * (tw + pad)
+        canvas[y0:y0 + img.shape[0], x0:x0 + img.shape[1]] = img
+        cv2.putText(canvas, str(k + 1), (x0, pad + r * (th + pad) + 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, 0, 2)
+    return cv2.imencode(".png", canvas)[1].tobytes()
+
+
+def read_page(crops, reader) -> list:
+    """一次调用读完一页所有答案格。"""
+    sheet = build_contact_sheet(crops)
+    payload = {
+        "model": reader.model,
+        "temperature": 0,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": SHEET_PROMPT},
+            {"type": "image_url", "image_url": {"url": _b64(sheet)}},
+        ]}],
+    }
+    req = urllib.request.Request(
+        reader.base_url + "/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {reader.api_key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=reader.timeout) as r:
+            body = json.loads(r.read())
+        text = body["choices"][0]["message"]["content"]
+    except (urllib.error.URLError, KeyError, IndexError, TimeoutError) as exc:
+        return [{"question": c["question"], "verdict": "pending",
+                 "reason": f"{reader.name}:{type(exc).__name__}"} for c in crops]
+
+    text = text if isinstance(text, str) else str(text)
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    m = re.search(r"\[.*\]", text, re.S)
+    items = []
+    if m:
+        try:
+            items = json.loads(m.group(0))
+        except Exception:
+            items = []
+
+    by_i = {}
+    for it in items:
+        try:
+            by_i[int(it.get("i"))] = it
+        except (TypeError, ValueError):
+            continue
+
+    out = []
+    for k, c in enumerate(crops):
+        it = by_i.get(k + 1, {})
+        out.append({"question": c["question"], "slot": c["slot"],
+                    "value": str(it.get("value", "")).strip(),
+                    "kind": it.get("type", "unreadable"),
+                    "confidence": float(it.get("confidence", 0.0) or 0.0),
+                    "verdict": "read" if it.get("type") == "answer" else "pending",
+                    "model": reader.name})
+    return out
+
+
 def _main():
     import argparse
 
@@ -234,6 +325,8 @@ def _main():
     p.add_argument("--page", type=int, default=1)
     p.add_argument("--out", default="out/readings.json")
     p.add_argument("--dump", default="out/crops", help="裁图输出目录")
+    p.add_argument("--sheet", action="store_true", help="导出拼图（一页一张）")
+    p.add_argument("--batch", action="store_true", help="用拼图一次读完，不逐题调用")
     a = p.parse_args()
 
     if a.case:
@@ -274,11 +367,33 @@ def _main():
                 f.write(c[key])
     print(f"导出裁图 {len(crops)} 组 -> {a.dump}")
 
+    if a.sheet:
+        sheet = build_contact_sheet(crops)
+        os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+        path = os.path.join(os.path.dirname(a.out) or ".", "contact_sheet.png")
+        with open(path, "wb") as f:
+            f.write(sheet)
+        print(f"拼图 {len(crops)} 格 -> {path}")
+
     readers = [r for r in (Reader.from_env("QWEN"), Reader.from_env("DOUBAO")) if r]
     if not readers:
         print("未配置 QWEN_API_KEY / DOUBAO_API_KEY，只导出裁图，不调用模型")
         return
-    results = read_slots(crops, readers)
+
+    if a.batch:
+        per_route = [read_page(crops, r) for r in readers]
+        print(f"拼图模式：{len(crops)} 格 / {len(readers)} 路 = {len(readers)} 次调用")
+        results = []
+        for k in range(len(crops)):
+            rs = [Reading(value=pr[k].get("value", ""), kind=pr[k].get("kind", "unreadable"),
+                          confidence=pr[k].get("confidence", 0.0),
+                          model=pr[k].get("model", "")) for pr in per_route]
+            v = arbitrate(*rs[:2]) if len(rs) >= 2 else {
+                "verdict": "single", "value": rs[0].value if rs else "", "reason": "只配置了一路"}
+            results.append({"question": crops[k]["question"], **v})
+    else:
+        results = read_slots(crops, readers)
+
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
