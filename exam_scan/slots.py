@@ -59,7 +59,7 @@ def detect_rules(ink: np.ndarray, min_len: int = 70, max_thick: int = 6):
     for i in range(1, n):
         x, y, w, h, area = stats[i]
         if w >= min_len and h <= max_thick and area / float(w * h) >= 0.55:
-            rules.append(Slot(x, y, x + w))
+            rules.append(Slot(int(x), int(y), int(x + w)))
     return rules
 
 
@@ -69,21 +69,59 @@ def classify_line(ink: np.ndarray, slot: Slot, gap: int = 6, reach: int = 30) ->
     hook = _density(ink, slot.x0 - 14, slot.x0 + 18, slot.y + 1, slot.y + reach)
     if up < 0.05 and dn > 0.10 and hook > 0.10:
         return RADICAL
-    if up > 0.10 and dn < 0.045:
+    # 阈值取 0.035：宽答案空上方的字往往只占槽宽一小段，用 0.10 会整条漏掉
+    if up > 0.035 and dn < 0.045:
         return ANSWER
     if up > 0.10 and dn > 0.10:
         return FRACTION
     return UNKNOWN
 
 
+def _column_height(ink: np.ndarray, x: int, y_ref: int, reach: int = 40, width: int = 18) -> int:
+    """邻墨的纵向跨度。取一小段宽度而不是单列，否则斜笔画（如 /）会只剩几像素。"""
+    y0, y1 = max(y_ref - reach, 0), min(y_ref + 8, ink.shape[0])
+    seg = ink[y0:y1, x:x + width]
+    idx = np.where(seg.any(axis=1))[0]
+    return int(idx.max() - idx.min()) if idx.size else 0
+
+
+def _is_inline_emphasis(ink: np.ndarray, slot: Slot, line_h: int, reach: int = 40) -> bool:
+    """词内强调下划线：右侧紧跟着同一行正文（整字），不是标点也不是行尾。
+    注意 line_h 是行距，字高约为它的 0.4 倍，所以阈值不能按行距取。
+    """
+    x_from = slot.x1 + 2
+    band = ink[max(slot.y - line_h, 0):slot.y + 8, x_from:x_from + reach]
+    cols = np.where(band.any(axis=0))[0]
+    if not cols.size:
+        return False
+    x = x_from + int(cols[0])
+    return _column_height(ink, x, slot.y) > line_h * 0.30
+
+
+def _is_heading_rule(ink: np.ndarray, slot: Slot, gap: int = 6, reach: int = 30) -> bool:
+    """标题下划线：文字就压在线上，几乎铺满整条槽。"""
+    up_band = ink[max(slot.y - reach, 0):slot.y - gap, slot.x0:slot.x1]
+    if up_band.size == 0:
+        return False
+    coverage = float((up_band > 0).any(axis=0).mean())
+    density = float((up_band > 0).mean())
+    return density > 0.55 and coverage > 0.85
+
+
 def detect_slots(gray: np.ndarray, merge_gap: int = 40, y_tol: int = 6):
-    """返回按 y 排序的答案槽。"""
+    """返回按 y 排序、过滤掉强调/标题/分数线/根号后的答案槽。"""
     ink = binarize(gray)
+    page_w = ink.shape[1]
+    line_h = estimate_line_height(ink)
+
     slots = []
     for s in detect_rules(ink):
         s.kind = classify_line(ink, s)
-        if s.kind == ANSWER:
-            slots.append(s)
+        if s.kind != ANSWER:
+            continue
+        if _is_heading_rule(ink, s) or _is_inline_emphasis(ink, s, line_h):
+            continue
+        slots.append(s)
     slots.sort(key=lambda s: (s.y, s.x0))
 
     merged = []
@@ -93,8 +131,19 @@ def detect_slots(gray: np.ndarray, merge_gap: int = 40, y_tol: int = 6):
                 m.x1 = max(m.x1, s.x1)
                 break
         else:
-            merged.append(Slot(s.x0, s.y, s.x1))
+            merged.append(Slot(int(s.x0), int(s.y), int(s.x1)))
     return merged
+
+
+def estimate_line_height(ink: np.ndarray) -> int:
+    """正文行高：行投影自相关的主周期。"""
+    r = (ink > 0).sum(axis=1).astype(float)
+    r = np.convolve(r, np.ones(5) / 5, mode="same")
+    x = r - r.mean()
+    ac = np.correlate(x, x, "full")[len(x) - 1:]
+    ac /= ac[0]
+    lo, hi = 50, min(170, len(ac))
+    return lo + int(np.argmax(ac[lo:hi]))
 
 
 def draw(gray: np.ndarray, slots, color=(0, 0, 220)):

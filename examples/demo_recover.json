@@ -1,0 +1,7 @@
+{
+  "constraints": [
+    "3*s - 4 = 7*s + 4"
+  ],
+  "candidate": "-2",
+  "symbol": "s"
+}

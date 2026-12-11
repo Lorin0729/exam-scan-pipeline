@@ -131,6 +131,27 @@ python -m exam_scan.grade --key examples/demo_key.json \
 | 题干关键信息不可读 | 反推补全 + 交叉验证，冲突则待核 |
 | 大面积涂改 | 只看最终结论，不以涂改判错 |
 
+## 三层结构：版面骨架 → 角色 → 反向验证
+
+三个命令可以单独跑，也可以串起来：
+
+```bash
+# ① 版面骨架：题号锚点、题干框、答案槽 → layout.json
+python -m exam_scan.layout --pdf paper.pdf --page 1 \
+       --out out/layout.json --overlay out/layout.png
+
+# ② 笔迹角色：答案 / 过程 / 草稿 / 涂鸦 / 疑似批改符号
+python -m exam_scan.roles --pdf paper.pdf --page 1 --layout out/layout.json \
+       --out out/roles.json --overlay out/roles.png
+
+# ③ 反向验证：解出被遮挡的未知量，和书写对照
+python -m exam_scan.recover --case examples/demo_recover.json
+```
+
+`layout.json` 里每题一个 `block_box`（题块）和若干 `slots`（答案槽）。题号不做 OCR，按位置顺序给 `index`，真实题号由读题步骤回填。
+
+实测一页 10 题：锚点 10 个全部对上，答案槽 2 个（第 9、10 题填空）全部归到正确题号；印刷公式不再被误判成手写。已知限制：选择题的 `（ ）` 槽识别不了——学生字母写在括号里，和括号连成一个连通域，这类题改用题干行整行裁图。
+
 ## 读取扫描件（切条拼图）
 
 ```bash
@@ -161,6 +182,9 @@ python -m exam_scan.verify --bank examples/demo_bank.json
 exam_scan/
   sheets.py   # PDF → 切条拼图
   slots.py    # 结构线 → 答案槽（区分答案横线/分数线/根号）
+  layout.py   # 一页 → layout.json（题号锚点 / 题干框 / 答案槽）
+  roles.py    # 笔迹角色判定（答案/过程/草稿/涂鸦/批改符号）
+  recover.py  # 反向验证：解出被遮挡的未知量并与书写对照
   grade.py    # 标准答案 + 学生作答 → 判定/得分/报告
   deck.py     # 题库 JSON → 答案 PPTX
   verify.py   # 批量验算示例
@@ -169,6 +193,7 @@ examples/
   demo_bank.json     # 自编示例题库（出答案）
   demo_key.json      # 自编示例答案库（批改）
   demo_student.json  # 自编示例学生作答
+  demo_recover.json  # 自编示例：反向验证
 tools/
   export_preview.ps1 # 用 PowerPoint 导出 PNG，检查排版溢出
   publish.ps1        # 首次发布：安装 gh → 登录 → 建库 → 推送
