@@ -38,6 +38,7 @@ class Reading:
     kind: str = "unreadable"          # answer / empty / unreadable
     confidence: float = 0.0
     model: str = ""
+    usage: dict = field(default_factory=dict)
 
     @property
     def usable(self) -> bool:
@@ -102,6 +103,7 @@ class Reader:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 body = json.loads(r.read())
             text = body["choices"][0]["message"]["content"]
+            usage = body.get("usage", {}) or {}
         except (urllib.error.URLError, KeyError, IndexError, TimeoutError) as exc:
             return Reading(kind="unreadable", confidence=0.0,
                            model=f"{self.name}:{type(exc).__name__}")
@@ -111,7 +113,7 @@ class Reader:
             kind = "unreadable"
         return Reading(value=str(data.get("value", "")).strip(), kind=kind,
                        confidence=float(data.get("confidence", 0.0) or 0.0),
-                       model=self.name)
+                       model=self.name, usage=usage)
 
 
 class MockReader:
@@ -262,8 +264,8 @@ def build_contact_sheet(crops, cols: int = 4, tile=(460, 150), pad: int = 14):
     return cv2.imencode(".png", canvas)[1].tobytes()
 
 
-def read_page(crops, reader) -> list:
-    """一次调用读完一页所有答案格。"""
+def read_page(crops, reader):
+    """一次调用读完一页所有答案格，返回 (逐格结果, usage)。"""
     sheet = build_contact_sheet(crops)
     payload = {
         "model": reader.model,
@@ -282,9 +284,12 @@ def read_page(crops, reader) -> list:
         with urllib.request.urlopen(req, timeout=reader.timeout) as r:
             body = json.loads(r.read())
         text = body["choices"][0]["message"]["content"]
+        usage = body.get("usage", {}) or {}
     except (urllib.error.URLError, KeyError, IndexError, TimeoutError) as exc:
-        return [{"question": c["question"], "verdict": "pending",
-                 "reason": f"{reader.name}:{type(exc).__name__}"} for c in crops]
+        return ([{"question": c["question"], "slot": c["slot"], "value": "",
+                  "kind": "unreadable", "confidence": 0.0,
+                  "verdict": "pending", "model": f"{reader.name}:{type(exc).__name__}"}
+                 for c in crops], {})
 
     text = text if isinstance(text, str) else str(text)
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
@@ -312,7 +317,35 @@ def read_page(crops, reader) -> list:
                     "confidence": float(it.get("confidence", 0.0) or 0.0),
                     "verdict": "read" if it.get("type") == "answer" else "pending",
                     "model": reader.name})
-    return out
+    return out, usage
+
+
+def _estimate(crops, batch: bool, px_per_token: int = 784, prompt_tokens: int = 320,
+              routes: int = 2) -> dict:
+    """没有 Key 时按像素面积估 token：视觉模型一般按 28x28 的块计费。"""
+    import cv2
+    import numpy as np
+
+    def area(png: bytes) -> int:
+        img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
+        return 0 if img is None else int(img.shape[0] * img.shape[1])
+
+    if batch:
+        calls = 1
+        tokens = area(build_contact_sheet(crops)) // px_per_token + prompt_tokens
+    else:
+        calls = len(crops)
+        tokens = (sum(area(c["stem_png"]) + area(c["answer_png"]) for c in crops) // px_per_token
+                  + prompt_tokens * len(crops))
+    return {"calls_estimated": calls * routes,
+            "prompt_tokens_estimated": tokens * routes,
+            "assumption": f"{px_per_token} px/token, prompt {prompt_tokens} token/次"}
+
+
+def _write_report(path: str, meter: dict):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(meter, f, ensure_ascii=False, indent=2)
 
 
 def _main():
@@ -327,6 +360,8 @@ def _main():
     p.add_argument("--dump", default="out/crops", help="裁图输出目录")
     p.add_argument("--sheet", action="store_true", help="导出拼图（一页一张）")
     p.add_argument("--batch", action="store_true", help="用拼图一次读完，不逐题调用")
+    p.add_argument("--limit", type=int, default=0, help="只处理前 N 个格子，控制试点的花费")
+    p.add_argument("--report", default="out/cost.json", help="消耗报表")
     a = p.parse_args()
 
     if a.case:
@@ -359,6 +394,8 @@ def _main():
         layout = json.load(f)
 
     crops = extract_crops(gray, layout)
+    if a.limit:
+        crops = crops[:a.limit]
     os.makedirs(a.dump, exist_ok=True)
     for c in crops:
         for suffix, key in (("stem", "stem_png"), ("ans", "answer_png")):
@@ -376,12 +413,28 @@ def _main():
         print(f"拼图 {len(crops)} 格 -> {path}")
 
     readers = [r for r in (Reader.from_env("QWEN"), Reader.from_env("DOUBAO")) if r]
+    meter = {"crops": len(crops), "readers": [r.name for r in readers],
+             "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "route": "batch" if a.batch else "per_slot"}
+
     if not readers:
-        print("未配置 QWEN_API_KEY / DOUBAO_API_KEY，只导出裁图，不调用模型")
+        est = _estimate(crops, a.batch)
+        meter.update(est)
+        meter["mode"] = "dry_run"
+        _write_report(a.report, meter)
+        print(f"未配置 Key，只做估算：{est['calls_estimated']} 次调用，"
+              f"约 {est['prompt_tokens_estimated']} 输入 token")
+        print(f"→ 配上 Key 后重跑，这里会换成 API 返回的真实 usage。报表：{a.report}")
         return
 
     if a.batch:
-        per_route = [read_page(crops, r) for r in readers]
+        per_route, usages = [], []
+        for r in readers:
+            items, usage = read_page(crops, r)
+            per_route.append(items)
+            usages.append(usage)
+            meter["calls"] += 1
+            meter["prompt_tokens"] += int(usage.get("prompt_tokens", 0) or 0)
+            meter["completion_tokens"] += int(usage.get("completion_tokens", 0) or 0)
         print(f"拼图模式：{len(crops)} 格 / {len(readers)} 路 = {len(readers)} 次调用")
         results = []
         for k in range(len(crops)):
@@ -393,6 +446,7 @@ def _main():
             results.append({"question": crops[k]["question"], **v})
     else:
         results = read_slots(crops, readers)
+        meter["calls"] = len(crops) * len(readers)
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     with open(a.out, "w", encoding="utf-8") as f:
@@ -400,6 +454,19 @@ def _main():
     for r in results:
         print(f"  第{r['question']}题 {r['verdict']:8s} {r['value'] or '—'}")
     print("->", a.out)
+
+    meter["mode"] = "measured"
+    meter["per_crop_prompt_tokens"] = round(meter["prompt_tokens"] / max(meter["crops"], 1), 1)
+    meter["class_40_extrapolation"] = {
+        "calls": meter["calls"] * 40,
+        "prompt_tokens": meter["prompt_tokens"] * 40,
+    }
+    _write_report(a.report, meter)
+    print(f"实测消耗：{meter['calls']} 次调用，输入 {meter['prompt_tokens']} token，"
+          f"输出 {meter['completion_tokens']} token")
+    print(f"每格均摊 {meter['per_crop_prompt_tokens']} 输入 token；"
+          f"按 40 人外推 {meter['class_40_extrapolation']['prompt_tokens']} token")
+    print("->", a.report)
 
 
 if __name__ == "__main__":

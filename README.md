@@ -211,6 +211,30 @@ prompt 里明确要求模型读不清时返回 `unreadable`，而不是给一个
 python -m exam_scan.reader --pdf paper.pdf --layout out/layout.json --sheet --batch
 ```
 
+## 试点：先测真实消耗
+
+不要凭感觉估成本。先配一把 Key、跑一页，让 API 自己报 token：
+
+```bash
+# 不配 Key 也能跑，输出的是按像素面积的估算
+python -m exam_scan.reader --pdf paper.pdf --layout out/layout.json --sheet --batch
+
+# 配了 Key 就是实测：直接读 API 返回的 usage
+python -m exam_scan.reader --pdf paper.pdf --layout out/layout.json --sheet --batch \
+       --limit 20 --report out/cost.json
+```
+
+`out/cost.json` 里区分两种状态：
+
+| `mode` | 含义 |
+|---|---|
+| `dry_run` | 没有 Key，只有按 784 px/token 的估算，带 `assumption` 字段说明假设 |
+| `measured` | 有 Key，`prompt_tokens` / `completion_tokens` 来自 API 的 `usage` 字段 |
+
+同时给出每格均摊 token 和按 40 人外推的总量，方便判断要不要本地化。
+
+`--limit N` 用来控制试点花费：先跑 20 个格子，够看出量级。
+
 ## 读取扫描件（切条拼图）
 
 ```bash
