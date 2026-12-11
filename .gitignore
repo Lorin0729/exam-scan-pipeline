@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 产物
+out/
+*.pptx
+preview*/
+sheets/
+
+# 系统
+.DS_Store
+Thumbs.db

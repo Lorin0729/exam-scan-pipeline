@@ -1,0 +1,4 @@
+pypdfium2>=4.30
+Pillow>=10.0
+sympy>=1.12
+python-pptx>=1.0
