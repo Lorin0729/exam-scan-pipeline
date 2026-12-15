@@ -9,9 +9,9 @@
 import json
 import os
 import re
+import sys
 
-import sympy as sp
-
+from .capabilities import CapabilityMissing, require
 from .grade import normalize
 
 STATUS = ("unique", "multiple", "interval", "none", "error")
@@ -20,8 +20,16 @@ STATUS = ("unique", "multiple", "interval", "none", "error")
 _REL = (">=", "<=", ">", "<", "=")
 
 
+def _sympy():
+    """惰性导入 sympy：缺依赖时抛 CapabilityMissing，而不是让 reader 导入期就崩。"""
+    require("sympy")
+    import sympy
+    return sympy
+
+
 def _expr(s: str, sym: str):
     """把中学写法转成 sympy 表达式。"""
+    sp = _sympy()
     from sympy.parsing.sympy_parser import (convert_xor, implicit_multiplication_application,
                                             parse_expr, standard_transformations)
 
@@ -35,6 +43,7 @@ def _expr(s: str, sym: str):
 
 def _split(constraint: str, sym: str):
     """返回 (关系符, 左式, 右式)；没有关系符时右式为 0。"""
+    sp = _sympy()
     e = normalize(constraint)
     for op in _REL:
         idx = e.find(op)
@@ -45,6 +54,7 @@ def _split(constraint: str, sym: str):
 
 def _interval_text(sol) -> str:
     """把 sympy 区间转成 "x>=3" 这种可读形式，方便与书写直接比对。"""
+    sp = _sympy()
     if isinstance(sol, sp.Interval):
         lo, hi = sol.start, sol.end
         left = "x>=" if not sol.left_open else "x>"
@@ -59,6 +69,7 @@ def _interval_text(sol) -> str:
 
 def solve(constraints, sym: str = "s"):
     """解一组条件，返回 (status, 解列表)。解统一用中性变量 x 表示。"""
+    sp = _sympy()
     x = sp.Symbol("x")
     rels, exprs = [], []
     try:
@@ -114,6 +125,7 @@ def _canon_ineq(s: str) -> str:
 
 def compare(status: str, solutions, candidate: str):
     """把反解结果与学生书写对照，返回 match / conflict / ambiguous / unknown。"""
+    sp = _sympy()
     if status in ("none", "error") or candidate is None:
         return "unknown"
     if status == "multiple":
@@ -156,7 +168,11 @@ def _main():
 
     with open(a.case, encoding="utf-8") as f:
         case = json.load(f)
-    res = recover(case["constraints"], case.get("candidate"), case.get("symbol", "s"))
+    try:
+        res = recover(case["constraints"], case.get("candidate"), case.get("symbol", "s"))
+    except CapabilityMissing as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(3)
 
     print(f"状态：{res['status']}　结论：{res['verdict']}　{res['note']}")
     print(f"解：{res['solutions']}　学生写：{res['candidate']}")

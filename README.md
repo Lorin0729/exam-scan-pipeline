@@ -27,11 +27,17 @@
 
 ## 安装
 
+系统 Python 受 PEP 668 保护（`externally-managed-environment`），必须用 venv：
+
 ```bash
-pip install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m exam_scan.doctor     # 依赖/配置自检
 ```
 
-依赖：`pypdfium2`（PDF 渲染）、`Pillow`（拼图）、`sympy`（符号判定）、`python-pptx`（出报告/答案册）。
+依赖：`pypdfium2`（PDF 渲染）、`Pillow`（拼图）、`sympy`（符号判定）、`python-pptx`（出报告/答案册），新版版面模块另需 `numpy`、`opencv-python-headless`。
+
+缺 `sympy` 时 `grade` 会以**退出码 3** 中止且不产出报告——不再静默降级出错分（确需降级用 `--strict=false`，报告会标 `degraded`）。
 
 ## 快速开始（批改）
 
@@ -39,13 +45,13 @@ pip install -r requirements.txt
 # 1) 建标准答案库：examples/demo_key.json
 # 2) 转写学生作答：examples/demo_student.json（题号 → 答案）
 # 3) 批改并出报告
-python -m exam_scan.grade --key examples/demo_key.json \
+.venv/bin/python -m exam_scan.grade --key examples/demo_key.json \
                           --student examples/demo_student.json \
                           --out out/report.md --json out/report.json \
                           --pptx out/report.pptx
 ```
 
-输出：`report.md`（得分、逐题判定表、错题清单）、`report.json`（结构化结果）、`report.pptx`（逐题判定 + 错题页）。
+输出：`report.md`（得分、逐题判定表、错题清单）、`report.json`（结构化结果，含 `meta` 依赖版本与 `degraded` 标记）、`report.pptx`（逐题判定 + 错题页）。
 
 示例数据跑出的结果：`11 / 18 分，正确 4 题，错误 2 题`。
 
@@ -276,10 +282,10 @@ python -m exam_scan.reader --pdf paper.pdf --layout out/layout.json --sheet --ba
 ## 读取扫描件（切条拼图）
 
 ```bash
-python -m exam_scan.sheets --pdf paper.pdf --layout examples/layout.json --out out/sheets
+python -m exam_scan.sheets --pdf paper.pdf --strips examples/strips.json --out out/sheets
 ```
 
-`examples/layout.json` 用 200dpi 坐标标定每页纵向切条与右边界。建议每张拼图放 3 条、每条覆盖 5–7 题；相邻切条留 2%–4% 重叠，切偏也能读全。
+`examples/strips.json` 用 200dpi 坐标标定每页纵向切条与右边界。建议每张拼图放 3 条、每条覆盖 5–7 题；相邻切条留 2%–4% 重叠，切偏也能读全。切条配置是 `strips.json`，**不是** `layout` 生成的页骨架 `layout.json`（旧参数名 `--layout` 仍可用，会提示弃用）。
 
 ## 生成答案册（出答案用）
 
@@ -301,7 +307,7 @@ python -m exam_scan.verify --bank examples/demo_bank.json
 
 ```
 exam_scan/
-  sheets.py   # PDF → 切条拼图
+  sheets.py   # PDF → 切条拼图（消费 strips.json）
   slots.py    # 结构线 → 答案槽（区分答案横线/分数线/根号）
   layout.py   # 一页 → layout.json（题号锚点 / 题干框 / 答案槽）
   roles.py    # 笔迹角色判定（答案/过程/草稿/涂鸦/批改符号）
@@ -309,19 +315,49 @@ exam_scan/
   reader.py   # 答案槽读数（单路/双路交叉裁决）
   recover.py  # 反向验证：解出被遮挡的未知量并与书写对照
   grade.py    # 标准答案 + 学生作答 → 判定/得分/报告
+  join.py     # readings.json + index_map.json → student.json（index 回填题号）
   deck.py     # 题库 JSON → 答案 PPTX
   verify.py   # 批量验算示例
+  capabilities.py # 依赖能力自检（缺依赖显式失败）
+  contracts.py    # JSON 契约与 dpi 校验
+  doctor.py   # 依赖/配置/平台自检
+  selftest.py # examples 双层回归基线
 examples/
-  layout.json        # 切条坐标示例
+  strips.json        # 切条配置示例（给 sheets）
+  index_map.json     # 题号回填映射示例（给 join）
   demo_bank.json     # 自编示例题库（出答案）
   demo_key.json      # 自编示例答案库（批改）
   demo_student.json  # 自编示例学生作答
   demo_recover.json  # 自编示例：反向验证
   demo_crosscheck.json # 自编示例：两路读数冲突与裁决
+  fixtures/make_fixture.py # 生成合成 PDF（无真实试卷），供回归用
 tools/
-  export_preview.ps1 # 用 PowerPoint 导出 PNG，检查排版溢出
-  publish.ps1        # 首次发布：安装 gh → 登录 → 建库 → 推送
+  export_preview.ps1 # 用 PowerPoint 导出 PNG，检查排版溢出（仅 Windows）
+  publish.ps1        # 首次发布：安装 gh → 登录 → 建库 → 推送（仅 Windows）
 ```
+
+## 自检与回归
+
+```bash
+.venv/bin/python -m exam_scan.doctor          # 依赖/配置/平台；缺依赖退出码 3
+.venv/bin/python -m exam_scan.selftest        # L1 纯 JSON + L2 合成 PDF
+.venv/bin/python -m exam_scan.answer_grid --selftest
+```
+
+`selftest` 会临时生成合成 PDF，覆盖 `layout / roles / read --dump / grid / strips`，
+并断言「缺 sympy 退出码 3 且不产出报告」「dpi 不一致退出码 4」「pending 转人工」。
+
+## 读数回填（readings.json → student.json）
+
+```bash
+.venv/bin/python -m exam_scan.join --readings out/readings.json \
+                                   --index-map examples/index_map.json \
+                                   --out out/student.json
+```
+
+`layout` 的 `index` 是页内位置序号，`join` 用 `index_map.json` 的
+`pages[页].offset` + `labels` 把它换成卷内真实题号；`pending` 读数写入
+`student.json` 的可选字段 `skipped`，批改时判「待人工」而不是判错。
 
 ## 使用边界
 

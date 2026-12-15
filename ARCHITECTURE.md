@@ -38,6 +38,29 @@
 | P1（收敛） | 统一 CLI、workdir 约定、join 回填、examples 双层基线 | 第 5.5 节 CI 命令全绿 |
 | P2（成本） | measured 计量修复、缓存、预算闸门、分级路由 | 第 6.7 节试点验收 |
 
+### 0.4 落地状态（v0.2，代码未提交）
+
+5 个 P0 已实现并通过 `python -m exam_scan.selftest` 的 38 条断言（L1 14 条 + L2 24 条，全绿）。
+第 1–7 章的 `[现状]` 是改造前的事实陈述，保留作为决策依据；其中的
+`examples/layout.json` 已更名为 `examples/strips.json`（`--layout` 参数名保留为弃用别名）。
+
+| P0 | 落地方式 | 验证 |
+|---|---|---|
+| P0-1 | `capabilities.py`（`require`/`CapabilityMissing`/`EXAM_SCAN_FORCE_MISSING`）；`grade` 入口 fail-fast（退出码 3、不落盘）、`report.json.meta` 记录依赖版本与 `degraded`、`report.md` 顶部横幅；`recover` 惰性导入 sympy，`reader` 入口 `require` | 缺 sympy：退出码 3 且无报告；`--strict=false`：退出码 0 + `degraded=true` |
+| P0-2 | `contracts.py:resolve_dpi`；`layout` 渲染 dpi 写入 JSON 并新增 `page`；`reader`/`roles` 默认继承 layout dpi，显式不一致退出码 4 | 200dpi layout + `--dpi 300` → 退出码 4（原先静默错裁） |
+| P0-3 | `sheets --strips`（`--layout` 弃用告警）；`contracts.load_strips/load_layout` 校验 schema | 旧别名可跑并告警；strips 误交 roles → 退出码 4（原先 `KeyError`） |
+| P0-4 | 新增 `join.py`：`index_map.json` 的 `pages[].offset` + `labels` 回填题号，`pending` 写入 `student.json.skipped`；`grade` 对 `skipped` 判「待人工」；`readings.json` 每项加 `page` | labels 覆盖、跨页 offset、pending 转人工、缺 page 报 4，四条断言 |
+| P0-5 | `normalize` 补 `≥ ≤ ≠`；多解改为「先归一化再按 `,;、或` 拆分」；空作答 + 待人工题返回 `None` | 6 条断言（含 `x>=3` vs `x≥3`、全角逗号乱序、`或` 乱序） |
+
+仍未落地（P1/P2，见第 0.3 节与附录 C）：
+
+- 统一 CLI 与 `python -m exam_scan <子命令>` 入口；`doctor` 目前以 `python -m exam_scan.doctor` 提供。
+- `layout/slots/roles/answer_grid/sheets/deck/verify` 缺 `cv2/numpy/pdfium/Pillow` 时仍是导入期
+  `ModuleNotFoundError`（退出码 1）；只有 `sympy`/`pptx` 走退出码 3。
+- `readings.json` 两种 schema（`--batch` 缺 `slot`/`readings`）、`per_slot` 未累加 `usage`（D-08/D-09）。
+- 末题 `block_box` 到页底导致 `scratch` 不可达（D-13）；锚点窄字阈值未参数化（D-15）。
+- `verify.py` 的验算用例仍为硬编码（D-16）。
+
 ---
 
 ## 1. 现状梳理

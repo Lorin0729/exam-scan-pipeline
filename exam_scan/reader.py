@@ -12,12 +12,12 @@ import io
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
 
 from .grade import same_answer
-from .recover import recover
 
 PROMPT = """你是数学阅卷助手。共两张图：
 第一张是一道题的题干（印刷体，可能含分式、根号、上下标）；
@@ -149,6 +149,8 @@ def arbitrate(a: Reading, b: Reading, constraints=None) -> dict:
         return {"verdict": "agree", "value": a.value, "reason": "两路一致"}
 
     if constraints:
+        from .recover import recover          # 惰性导入：无约束时不需要 sympy
+
         hits = []
         for r in (a, b):
             res = recover(constraints, r.value)
@@ -351,11 +353,16 @@ def _write_report(path: str, meter: dict):
 def _main():
     import argparse
 
+    from .capabilities import CapabilityMissing, require
+    from .contracts import EXIT_CONTRACT, ContractError, load_layout, resolve_dpi
+
     p = argparse.ArgumentParser(description="答案槽读数：单路/双路交叉裁决")
     p.add_argument("--case", help="JSON：{primary, secondary, constraints}")
     p.add_argument("--pdf", help="配合 --layout 导出裁图，不联网")
-    p.add_argument("--layout", help="layout.json")
+    p.add_argument("--layout", help="layout.json（页骨架）")
     p.add_argument("--page", type=int, default=1)
+    p.add_argument("--dpi", type=int, default=None,
+                   help="默认取 layout.json 的 dpi；显式指定且不一致会报错")
     p.add_argument("--out", default="out/readings.json")
     p.add_argument("--dump", default="out/crops", help="裁图输出目录")
     p.add_argument("--sheet", action="store_true", help="导出拼图（一页一张）")
@@ -363,6 +370,15 @@ def _main():
     p.add_argument("--limit", type=int, default=0, help="只处理前 N 个格子，控制试点的花费")
     p.add_argument("--report", default="out/cost.json", help="消耗报表")
     a = p.parse_args()
+
+    try:
+        if a.case:
+            require("sympy")
+        else:
+            require("sympy", "numpy", "cv2", "pdfium")
+    except CapabilityMissing as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(3)
 
     if a.case:
         with open(a.case, encoding="utf-8") as f:
@@ -386,12 +402,15 @@ def _main():
     import numpy as np
     import pypdfium2 as pdfium
 
-    from .layout import build_layout
+    try:
+        layout = load_layout(a.layout)
+        dpi = resolve_dpi(layout, a.dpi)
+    except ContractError as exc:
+        print(f"契约校验失败：{exc}", file=sys.stderr)
+        raise SystemExit(EXIT_CONTRACT)
 
     doc = pdfium.PdfDocument(a.pdf)
-    gray = np.array(doc[a.page - 1].render(scale=300 / 72).to_pil().convert("L"))
-    with open(a.layout, encoding="utf-8") as f:
-        layout = json.load(f)
+    gray = np.array(doc[a.page - 1].render(scale=dpi / 72).to_pil().convert("L"))
 
     crops = extract_crops(gray, layout)
     if a.limit:
@@ -447,6 +466,9 @@ def _main():
     else:
         results = read_slots(crops, readers)
         meter["calls"] = len(crops) * len(readers)
+
+    for r in results:
+        r["page"] = a.page            # join 回填题号需要页号（layout.index 每页从 1 开始）
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     with open(a.out, "w", encoding="utf-8") as f:

@@ -8,6 +8,7 @@ process 只作为错因证据，scratch 直接忽略，scribble 标记为无法�
 """
 import json
 import os
+import sys
 
 import cv2
 import numpy as np
@@ -179,19 +180,34 @@ def _main():
 
     import pypdfium2 as pdfium
 
+    from .capabilities import CapabilityMissing, require
+    from .contracts import EXIT_CONTRACT, ContractError, load_layout, resolve_dpi
+
     p = argparse.ArgumentParser(description="笔迹角色判定")
     p.add_argument("--pdf", required=True)
     p.add_argument("--page", type=int, default=1)
     p.add_argument("--layout", required=True)
-    p.add_argument("--dpi", type=int, default=300)
+    p.add_argument("--dpi", type=int, default=None,
+                   help="默认取 layout.json 的 dpi；显式指定且不一致会报错")
     p.add_argument("--out", default="out/roles.json")
     p.add_argument("--overlay", default="out/roles.png")
     a = p.parse_args()
 
-    with open(a.layout, encoding="utf-8") as f:
-        layout = json.load(f)
+    try:
+        require("numpy", "cv2", "pdfium")
+    except CapabilityMissing as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(3)
+
+    try:
+        layout = load_layout(a.layout)
+        dpi = resolve_dpi(layout, a.dpi)
+    except ContractError as exc:
+        print(f"契约校验失败：{exc}", file=sys.stderr)
+        raise SystemExit(EXIT_CONTRACT)
+
     doc = pdfium.PdfDocument(a.pdf)
-    gray = np.array(doc[a.page - 1].render(scale=a.dpi / 72).to_pil().convert("L"))
+    gray = np.array(doc[a.page - 1].render(scale=dpi / 72).to_pil().convert("L"))
 
     res = detect_roles(gray, layout)
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)

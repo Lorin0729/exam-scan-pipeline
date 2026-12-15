@@ -10,7 +10,12 @@
 import argparse
 import json
 import os
+import platform
 import re
+import sys
+
+from . import __version__
+from .capabilities import CapabilityMissing, missing, require, versions
 
 SUP = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5",
        "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9", "⁻": "-", "⁺": "+", "ⁿ": "n", "ᵐ": "m"}
@@ -27,6 +32,8 @@ def normalize(s):
     s = s.replace("−", "-").replace("–", "-").replace("—", "-").replace("－", "-")
     s = s.replace("×", "*").replace("·", "*").replace("÷", "/")
     s = s.replace("＝", "=")
+    # reader 的 prompt 要求模型输出 >= <=，标准答案库常用 ≥ ≤；不归一化会把等价写法判错
+    s = s.replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
     for k, v in SUP.items():
         s = s.replace(k, "^" + v if k in "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺" else v)
     s = re.sub(r"\s+", "", s)
@@ -34,13 +41,14 @@ def normalize(s):
 
 
 def _to_sympy(expr):
-    """把常见中学写法转成 sympy 表达式；失败返回 None。"""
-    try:
-        import sympy as sp
-        from sympy.parsing.sympy_parser import (convert_xor, implicit_multiplication_application,
-                                                parse_expr, standard_transformations)
-    except Exception:
-        return None
+    """把常见中学写法转成 sympy 表达式。
+
+    解析失败返回 None；缺 sympy 抛 CapabilityMissing——缺依赖不能伪装成"不合法"。
+    """
+    require("sympy")
+    from sympy.parsing.sympy_parser import (convert_xor, implicit_multiplication_application,
+                                            parse_expr, standard_transformations)
+
     e = normalize(expr)
     if not e or any(t in e for t in ("≠", "≤", "≥", "<", ">", "=")):
         return None
@@ -67,16 +75,26 @@ def _numeric(s):
     return None
 
 
-def same_answer(student, key):
-    """返回 True/False/None（None 表示需人工）。"""
+def _parts(s):
+    """多解拆分：先归一化再拆，全角逗号/顿号/分号/「或」都算分隔符。"""
+    return [p for p in re.split(r"[,;、或]", normalize(s)) if p]
+
+
+def same_answer(student, key, symbolic=True):
+    """返回 True/False/None（None 表示需人工）。
+
+    symbolic=False 时跳过符号等价（仅用于显式降级，调用方必须自行标记 degraded）；
+    缺 sympy 且 symbolic=True 时抛 CapabilityMissing，不再静默返回 False。
+    """
     s_raw, k_raw = str(student or ""), str(key or "")
-    if any(h in k_raw for h in PENDING_HINTS) or not s_raw.strip():
-        if not s_raw.strip():
-            return False
+    pending = any(h in k_raw for h in PENDING_HINTS)
+    if not s_raw.strip():
+        # 待人工题空着 = 无法判定；普通题空着 = 错
+        return None if pending else False
+    if pending:
         return None
     # 多解：按常见分隔符拆开比较（顺序无关）
-    parts_s = [p for p in re.split(r"[、,;；]", s_raw) if p.strip()]
-    parts_k = [p for p in re.split(r"[、,;；]", k_raw) if p.strip()]
+    parts_s, parts_k = _parts(s_raw), _parts(k_raw)
     if len(parts_s) > 1 or len(parts_k) > 1:
         if len(parts_s) != len(parts_k):
             return False
@@ -84,7 +102,7 @@ def same_answer(student, key):
         for ps in parts_s:
             hit = False
             for i, pk in enumerate(parts_k):
-                if not used[i] and same_answer(ps, pk) is True:
+                if not used[i] and same_answer(ps, pk, symbolic) is True:
                     used[i] = True
                     hit = True
                     break
@@ -96,6 +114,8 @@ def same_answer(student, key):
     ns, nk = _numeric(s_raw), _numeric(k_raw)
     if ns is not None and nk is not None:
         return abs(ns - nk) < 1e-9
+    if not symbolic:
+        return False
     es, ek = _to_sympy(s_raw), _to_sympy(k_raw)
     if es is not None and ek is not None:
         try:
@@ -106,15 +126,23 @@ def same_answer(student, key):
     return False
 
 
-def grade(key, student):
+def grade(key, student, symbolic=True):
     stu = {int(d["n"]): d for d in student["items"]}
+    skipped = {int(d["n"]): d.get("reason", "") for d in student.get("skipped", [])}
     rows, earned, total = [], 0.0, 0.0
     for k in key["items"]:
         n = int(k["n"])
         pts = float(k.get("points", 2))
         total += pts
-        s = stu.get(n, {})
-        verdict = same_answer(s.get("a", ""), k.get("a", ""))
+        s = stu.get(n)
+        note = k.get("note", "")
+        if s is None and n in skipped:
+            # 读数 pending / 无 key：转人工，不判错
+            verdict = None
+            note = note or skipped[n]
+        else:
+            s = s or {}
+            verdict = same_answer(s.get("a", ""), k.get("a", ""), symbolic)
         if verdict is True:
             earned += pts
             status = "正确"
@@ -123,8 +151,8 @@ def grade(key, student):
         else:
             status = "错误"
         rows.append(dict(n=n, q=k.get("q", ""), key=k.get("a", ""),
-                         stu=s.get("a", ""), points=pts,
-                         status=status, note=k.get("note", "")))
+                         stu=(s or {}).get("a", ""), points=pts,
+                         status=status, note=note))
     return dict(rows=rows, earned=earned, total=total,
                 wrong=[r for r in rows if r["status"] == "错误"],
                 pending=[r for r in rows if r["status"] == "待人工"])
@@ -132,10 +160,14 @@ def grade(key, student):
 
 def to_markdown(report, title="批改报告"):
     ok = len([r for r in report["rows"] if r["status"] == "正确"])
-    lines = [f"# {title}", "",
-             f"- 得分：**{report['earned']:g} / {report['total']:g}**",
-             f"- 正确：{ok} 题　错误：{len(report['wrong'])} 题　待人工：{len(report['pending'])} 题", "",
-             "| 题号 | 结果 | 学生答案 | 标准答案 |", "|---|---|---|---|"]
+    meta = report.get("meta") or {}
+    lines = [f"# {title}", ""]
+    if meta.get("degraded"):
+        reasons = "、".join(meta.get("degraded_reasons") or ["未知"])
+        lines += [f"> **降级运行**：缺少 {reasons}，等价写法会被判错，本报告分数不可直接采用。", ""]
+    lines += [f"- 得分：**{report['earned']:g} / {report['total']:g}**",
+              f"- 正确：{ok} 题　错误：{len(report['wrong'])} 题　待人工：{len(report['pending'])} 题", "",
+              "| 题号 | 结果 | 学生答案 | 标准答案 |", "|---|---|---|---|"]
     for r in report["rows"]:
         lines.append(f"| {r['n']} | {r['status']} | {r['stu'] or '—'} | {r['key']} |")
     if report["wrong"]:
@@ -189,24 +221,54 @@ def build_report_pptx(report, out_path, title="批改报告"):
     return deck.save(out_path)
 
 
-def main():
+def _bool(v):
+    return str(v).strip().lower() not in ("0", "false", "no", "off")
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description="批改提速：答案比对与报告生成")
     ap.add_argument("--key", required=True)
     ap.add_argument("--student", required=True)
     ap.add_argument("--out", default="out/report.md")
     ap.add_argument("--json", default="out/report.json")
     ap.add_argument("--pptx", default="")
-    args = ap.parse_args()
+    ap.add_argument("--strict", type=_bool, default=True,
+                    help="缺依赖时直接失败（默认）；--strict=false 允许降级，但报告会写 degraded 标记")
+    args = ap.parse_args(argv)
+
+    needed = ["sympy"] + (["pptx"] if args.pptx else [])
+    degraded = False
+    try:
+        require(*needed)
+    except CapabilityMissing as exc:
+        if args.strict:
+            print(exc, file=sys.stderr)
+            print("已中止：不产出任何报告（确需降级请加 --strict=false，报告会标记 degraded）",
+                  file=sys.stderr)
+            raise SystemExit(3)
+        print(f"警告：降级运行（缺 {'、'.join(exc.names)}），等价写法会被判错", file=sys.stderr)
+        degraded = True
+        if args.pptx and "pptx" in exc.names:
+            print("警告：缺 python-pptx，跳过 --pptx 输出", file=sys.stderr)
+            args.pptx = ""
 
     with open(args.key, "r", encoding="utf-8") as f:
         key = json.load(f)
     with open(args.student, "r", encoding="utf-8") as f:
         student = json.load(f)
 
-    report = grade(key, student)
+    report = grade(key, student, symbolic=not degraded)
+    report["meta"] = {
+        "tool": __version__,
+        "python": platform.python_version(),
+        "capabilities": versions("sympy", "pptx", "numpy", "cv2"),
+        "degraded": degraded,
+        "degraded_reasons": missing(*needed) if degraded else [],
+    }
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(to_markdown(report, key.get("title", "批改报告")))
+    os.makedirs(os.path.dirname(os.path.abspath(args.json)), exist_ok=True)
     with open(args.json, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     print(f"得分 {report['earned']:g}/{report['total']:g}　错误 {len(report['wrong'])} 题　待人工 {len(report['pending'])} 题")

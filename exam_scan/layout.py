@@ -69,7 +69,7 @@ def detect_anchors(ink, margin: int, line_h: int):
     return merged
 
 
-def build_layout(gray: np.ndarray, dpi: int = 300, source: str = ""):
+def build_layout(gray: np.ndarray, dpi: int = 300, source: str = "", page: int = 1):
     ink = S.binarize(gray)
     H, W = ink.shape
     line_h = S.estimate_line_height(ink)
@@ -107,6 +107,7 @@ def build_layout(gray: np.ndarray, dpi: int = 300, source: str = ""):
 
     return {
         "source": os.path.basename(source),
+        "page": page,
         "dpi": dpi,
         "size": [W, H],
         "line_h": line_h,
@@ -177,7 +178,7 @@ def _main():
 
     doc = pdfium.PdfDocument(a.pdf)
     gray = np.array(doc[a.page - 1].render(scale=a.dpi / 72).to_pil().convert("L"))
-    layout = build_layout(gray, a.dpi, a.pdf)
+    layout = build_layout(gray, a.dpi, a.pdf, a.page)
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
 
     with open(a.out, "w", encoding="utf-8") as f:
