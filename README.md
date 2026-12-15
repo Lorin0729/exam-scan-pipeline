@@ -27,7 +27,10 @@
 
 ## 安装
 
+系统 Python 若为 PEP 668 externally-managed（Debian/Ubuntu 自带 Python 等），必须用 venv：
+
 ```bash
+python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 ```
 
@@ -49,6 +52,17 @@ python -m exam_scan.grade --key examples/demo_key.json \
 
 示例数据跑出的结果：`11 / 18 分，正确 4 题，错误 2 题`。
 
+## 回归测试
+
+`examples/` 下 6 个样例已固化为 pytest 回归基线，断言值全部来自实际运行：
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+基线结果：批改 `11 / 18`（正确 4、错误 2、待人工 0）；`recover` 唯一解 `-2` 且与书写一致；`crosscheck` 裁决为 `resolved`、采信 `x>=3`；答案册 5 页；`verify` 6 项全过；`layout` 切条 2 页共 4 张拼图。缺少 sympy 时 `grade` 抛 `SympyMissingError`。
+
 ## 判定规则
 
 | 情况 | 处理 |
@@ -59,6 +73,8 @@ python -m exam_scan.grade --key examples/demo_key.json \
 | 符号/上下标/全角半角差异 | 归一化后比较 |
 | 证明题、作图题、答案含"略" | 标记为「待人工」，不计错 |
 | 空白 | 判错 |
+
+符号等价依赖 `sympy`。它缺失时 `grade` 直接抛 `SympyMissingError` 并提示安装，不再静默退化成字符串比较——否则 `(x−2)(x+2)` 这类等价答案会被悄悄判错（示例卷会从 11/18 变成 9/18）。
 
 ## 没有空白卷，怎么把学生笔迹挑出来
 
@@ -318,6 +334,7 @@ examples/
   demo_student.json  # 自编示例学生作答
   demo_recover.json  # 自编示例：反向验证
   demo_crosscheck.json # 自编示例：两路读数冲突与裁决
+tests/               # pytest 回归基线（固化 examples/ 的真实运行结果）
 tools/
   export_preview.ps1 # 用 PowerPoint 导出 PNG，检查排版溢出
   publish.ps1        # 首次发布：安装 gh → 登录 → 建库 → 推送

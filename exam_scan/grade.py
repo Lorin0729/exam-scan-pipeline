@@ -18,6 +18,23 @@ SUP = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5",
 PENDING_HINTS = ("略", "见", "证明", "待", "如图")
 
 
+class SympyMissingError(RuntimeError):
+    """缺少 sympy 依赖。显式抛出，避免把符号等价题静默判成错误。"""
+
+
+def _require_sympy():
+    """sympy 是硬依赖：缺失时直接报错，不退化成字符串比较。"""
+    try:
+        import sympy  # noqa: F401
+        from sympy.parsing.sympy_parser import (  # noqa: F401
+            convert_xor, implicit_multiplication_application, parse_expr,
+            standard_transformations)
+    except Exception as exc:
+        raise SympyMissingError(
+            "缺少依赖 sympy，无法进行符号等价判定；请先执行 pip install sympy"
+        ) from exc
+
+
 def normalize(s):
     """统一全角/半角、符号与上下标，便于比较。"""
     if s is None:
@@ -34,13 +51,10 @@ def normalize(s):
 
 
 def _to_sympy(expr):
-    """把常见中学写法转成 sympy 表达式；失败返回 None。"""
-    try:
-        import sympy as sp
-        from sympy.parsing.sympy_parser import (convert_xor, implicit_multiplication_application,
-                                                parse_expr, standard_transformations)
-    except Exception:
-        return None
+    """把常见中学写法转成 sympy 表达式；失败返回 None（缺依赖则直接报错）。"""
+    _require_sympy()
+    from sympy.parsing.sympy_parser import (convert_xor, implicit_multiplication_application,
+                                            parse_expr, standard_transformations)
     e = normalize(expr)
     if not e or any(t in e for t in ("≠", "≤", "≥", "<", ">", "=")):
         return None
@@ -68,7 +82,8 @@ def _numeric(s):
 
 
 def same_answer(student, key):
-    """返回 True/False/None（None 表示需人工）。"""
+    """返回 True/False/None（None 表示需人工）。缺 sympy 时抛 SympyMissingError。"""
+    _require_sympy()
     s_raw, k_raw = str(student or ""), str(key or "")
     if any(h in k_raw for h in PENDING_HINTS) or not s_raw.strip():
         if not s_raw.strip():
@@ -107,6 +122,7 @@ def same_answer(student, key):
 
 
 def grade(key, student):
+    _require_sympy()  # 缺依赖时整批报错，不允许静默降到 9/18
     stu = {int(d["n"]): d for d in student["items"]}
     rows, earned, total = [], 0.0, 0.0
     for k in key["items"]:
